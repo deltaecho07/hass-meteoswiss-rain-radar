@@ -1,0 +1,180 @@
+# AGENTS.md
+
+Guidance for AI coding agents (Claude Code, Codex, OpenCode, …) working in this repository.
+
+## Project Overview
+
+Custom Home Assistant integration (installed via HACS) that pulls the latest MeteoSwiss
+"Radar precipitation" VL HDF5 image from the free MeteoSwiss open data API every 5 minutes,
+and reports whether it is raining around the user's home location.
+
+Entities exposed (one device, `has_entity_name`):
+
+- `binary_sensor.*` **Rain** — rain detected within the configured radius (`true`/`false`)
+- `sensor.*` **Distance** — distance in km to the nearest rain (grid-based, 1 cell ≈ 1 km)
+- `sensor.*` **Last Radar Image** — timestamp of the radar image currently in use
+
+Data source: `https://data.geo.admin.ch/ch.meteoschweiz.ogd-radar-precip/YYYYMMDD-ch/rzcYYDDDHHMMvl.001.h5`
+(a new VL radar composite is published every 5 minutes, with a delay of up to a few minutes).
+
+The integration is Switzerland-only (`"country": ["CH"]` in `hacs.json`). It requires the
+user to have set their location in Home Assistant (`hass.config` latitude/longitude are
+used in the config flow). No API key or auth is needed — the data service is open.
+
+## Repository Layout
+
+```
+custom_components/meteoswiss_rain_radar/    # the integration
+  __init__.py            # async_setup_entry / async_unload_entry, coordinator lifecycle
+  manifest.json          # HA manifest: domain, requirements, version, iot_class=cloud_polling
+  const.py               # DOMAIN, PLATFORMS, defaults, CONF_* keys, API base URL, VERSION
+  config_flow.py         # user flow (radius + threshold; lat/lon captured from hass.config) + options flow
+  coordinator.py         # MeteoSwissRainRadarCoordinator: scheduling + data pipeline
+  radar_downloader.py    # RadarDownloader: lazy shared httpx client, HEAD check + GET
+  radar.py               # RadarData: h5 parsing (h5py/numpy), builds boolean rain_mask
+  geo.py                 # wgs84_to_grid(): WGS84 -> CH1903+ (EPSG:2056) via pyproj
+  detector.py            # RainDetector: nearest wet cell within radius
+  models.py              # RadarResult dataclass (coordinator payload)
+  entity.py              # CoordinatorEntity base with device_info
+  sensor.py              # Distance + Last Radar Image sensors
+  binary_sensor.py       # Rain binary sensor
+  brand/                 # HACS branding images
+tests/
+  test_coordinator.py    # scheduling + _async_update_data (hass + freezer fixtures)
+  test_radar_data.py     # h5 parsing, uses in-memory fake h5 files
+  test_radar_downloader.py # URL building + mocked HTTP (httpx_mock)
+.github/workflows/tests.yml   # CI: ruff, pytest, hassfest, HACS validation
+hacs.json                # HACS metadata
+pyproject.toml           # project metadata + [tool.ruff] + [tool.pytest] config
+requirements_test.txt    # test/lint deps + runtime deps of the integration
+```
+
+## Architecture / Data Flow
+
+The data pipeline per refresh (driven by `coordinator._async_update_data`):
+
+1. `_expected_timestamp()` floors "now" to the last 5-minute mark → that is which radar
+   file the current half-hour cycle *should* contain.
+2. `RadarDownloader.radar_exists(timestamp)` — HTTP `HEAD`; the VL file is only published
+   after a delay, so this is usually 404 right after the mark.
+3. If not yet published:
+   - reschedule a retry in 15 s (`_schedule_next_update(retry=True)`), and
+   - if we already have data, silently return the previous `RadarResult` (keeps entities
+     available — deliberate behavior, see "Gotchas"); only raise `UpdateFailed` when we
+     have never succeeded.
+4. `RadarDownloader.fetch_radar(timestamp)` — HTTP `GET` → `BytesIO`.
+5. `RadarData.from_bytes(bytes, threshold)` — reads `dataset1/data1/data` (reflectivity),
+   converts the `where/UL_lat, UL_lon` corner to LV95 grid coordinates, and builds
+   `rain_mask = values > threshold` (strict `>`!).
+6. `RainDetector.detect(radar, lat, lon, radius_km)` — converts home position to the same
+   LV95 grid, scans a disk of `ceil(radius_km)` cells around it, returns
+   `(rain: bool, distance_km: float | None)`.
+7. Result stored in `RadarResult` (models.py) and the next 5-minute update is scheduled.
+
+Scheduling quirk: instead of the standard `update_interval`, the coordinator schedules an
+`async_track_point_in_utc_time` callback for `next 5-minute mark + 50 s` (handles the
+hour rollover at minute 57–59). Do not replace this with a plain polling interval without
+understanding the retry logic above.
+
+`__init__.py` wires it up: creates the coordinator, stores it in `hass.data[DOMAIN]`
+*and* `entry.runtime_data`, forwards platform setups. On unload the platforms are unloaded
+*after* `coordinator.stop()` (which closes the shared httpx client and removes the time
+listener) — keep that order.
+
+## Development Setup
+
+Requires Python ≥ 3.12 (Home Assistant constraint; the system `python3` on macOS is too old —
+use a 3.12+/3.13 interpreter, e.g. Homebrew).
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/pip install -r requirements_test.txt
+```
+
+(No application runtime dependencies beyond what `requirements_test.txt` covers —
+`homeassistant` itself is a test/lint dependency here, since this is a custom component
+repo, not a full HA-core project.)
+
+## Commands
+
+Run everything from the repository root (tests import `custom_components...` and rely on
+the root being on `sys.path`):
+
+```bash
+.venv/bin/ruff check                 # lint (what CI runs)
+.venv/bin/ruff check --fix           # lint with auto-fixes
+.venv/bin/pytest                     # full test suite
+.venv/bin/pytest tests/test_coordinator.py
+.venv/bin/pytest -k "threshold"      # single test / expression
+```
+
+There is no build step. `mypy` is installed but not part of CI and has no config.
+
+## Code Style
+
+- Ruff is the linter: `line-length = 88`, `target-version = py312`, rules `E`, `F`, `I`
+  (pycodestyle, pyflakes, **isort**). Import order and 88-char lines are enforced — run
+  `ruff check --fix` before committing.
+- The codebase uses `from __future__ import annotations` and modern type syntax
+  (`float | None`, `type X = ...` aliases). Follow that.
+- Docstrings and comments in English (public repository).
+- Entity naming: new entities get a `unique_id` of `<entry.entry_id>_<suffix>` and are
+  added in the platform module's `async_setup_entry`; the base class is
+  `MeteoSwissRainRadarEntity` (entity.py) with `_attr_has_entity_name = True`.
+- Config values: `radius` and `threshold` may live in `entry.data` *or* `entry.options`
+  (options flow overrides). Access them as
+  `entry.options.get(CONF_X, entry.data[CONF_X])` — never read `entry.data` alone.
+
+## Testing Conventions
+
+- `pytest` with `asyncio_mode = "auto"` (pyproject) — async test functions just work;
+  existing tests still carry `@pytest.mark.asyncio` markers (harmless).
+- HA-dependent tests use the `hass` and `MockConfigEntry` fixtures from
+  `pytest-homeassistant_custom-component`; time-dependent tests use `freezer`
+  (pytest-freezer).
+- All network access is mocked: `httpx_mock` (pytest-httpx) for the downloader,
+  `unittest.mock` patches for `RadarData`/`RadarDownloader`/`RainDetector` in the
+  coordinator tests. Never hit the real MeteoSwiss API from tests.
+- When patching a helper that is imported into a module (e.g. `wgs84_to_grid` in
+  `radar.py`), patch it **at the point of use** (`...radar.wgs84_to_grid`), not in the
+  defining module.
+- `RadarData` tests build fake in-memory h5 files with h5py (see
+  `test_radar_data._build_fake_h5_bytes`) — reuse that helper instead of downloading
+  real radar files.
+- CI (`.github/workflows/tests.yml`) runs: `ruff check` → `pytest` → `hassfest` → HACS
+  validation, on Python 3.12, plus a weekly cron to catch upstream Home Assistant
+  changes.
+
+## Gotchas (learned from the git history)
+
+- **Do not "modernize" the API base URL** in `const.py` (`data.geo.admin.ch`): a switch
+  to a newer endpoint was attempted and deliberately reverted (commit `54f6a85`).
+- The VL file for timestamp T appears only after a delay; the 15 s retry + "keep last
+  good data" behavior in `coordinator._async_update_data` is intentional (commit
+  `797b137`). Tests pin both behaviors.
+- `RadarDownloader.build_url()` returns `(filename, url)` — the order is counterintuitive;
+  callers destructure with `_, url = ...`.
+- Rain threshold comparison is strictly `>`: a value exactly at the threshold is **not**
+  rain. `test_from_bytes_threshold_boundary_is_exclusive` asserts this.
+- `RadarDownloader` lazily creates **one** shared `httpx.AsyncClient` (timeout 30 s) and
+  sends `Cache-Control: no-cache` to defeat edge caches. `coordinator.stop()` closes it.
+  Don't spawn a client per request.
+- The h5 `where/xscale` attribute is in meters (1000 for the VL product); the detector
+  treats one grid cell as 1 km when reporting distance.
+
+## Versioning & Releases
+
+- `manifest.json` → `version` and `pyproject.toml` → `version` are the two sources of
+  truth shown to users/HACS. `const.VERSION` currently lags behind and should be bumped
+  along with them.
+- Release flow: bump the version in `manifest.json` + `pyproject.toml` (+ `const.VERSION`
+  for consistency) → commit → create a git tag (HACS updates are tag-based).
+- `hacs.json` must keep `country: ["CH"]` and the integration name.
+
+## Known Inconsistencies (resolve, don't paper over)
+
+- `LICENSE` file is **MIT** but `pyproject.toml` declares `license = "Apache-2.0"`.
+  Pick one with the maintainer; don't silently change either.
+- `const.py` `VERSION = "0.1.0"` is stale relative to the 0.1.3 in manifest/pyproject.
+- `requirements_test.txt` has a stray trailing space after `pytest-asyncio`; harmless but
+  tidy it if you touch the file.
