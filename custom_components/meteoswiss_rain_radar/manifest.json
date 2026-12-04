@@ -7,5 +7,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/deltaecho07/hass-meteoswiss-rain-radar/issues",
   "requirements": ["h5py", "numpy", "pyproj"],
-  "version": "0.1.4"
+  "version": "0.1.5"
 }

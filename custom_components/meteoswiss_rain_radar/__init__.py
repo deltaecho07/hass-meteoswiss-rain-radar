@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry
+import logging
+
+from homeassistant.config_entries import ConfigEntry, ConfigEntryNotReady
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN, PLATFORMS
 from .coordinator import MeteoSwissRainRadarCoordinator
+
+_LOGGER = logging.getLogger(__name__)
 
 type MeteoSwissRainRadarConfigEntry = ConfigEntry[MeteoSwissRainRadarCoordinator]
 
@@ -19,7 +23,20 @@ async def async_setup_entry(
         hass,
         entry,
     )
-    await coordinator.async_config_entry_first_refresh()
+
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryNotReady as err:
+        # The latest radar file may legitimately not be available yet
+        # (publication delay, or a changed product filename). The entry
+        # must still come up: the coordinator's retry loop keeps trying
+        # in the background and the entities fill in once data arrives.
+        _LOGGER.warning(
+            "Could not fetch the first radar image (%s); "
+            "continuing setup, the coordinator will keep retrying.",
+            err.__cause__ or err,
+        )
+
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
     coordinator.start()

@@ -107,29 +107,42 @@ class MeteoSwissRainRadarCoordinator(DataUpdateCoordinator[RadarResult]):
     async def _async_update_data(
         self,
     ) -> RadarResult:
-        timestamp = self._expected_timestamp()
+        expected = self._expected_timestamp()
 
         retry = False
         try:
-            if not await self.downloader.radar_exists(
-                timestamp,
-            ):
+            available = await self.downloader.find_available_radar(expected)
+
+            if available is None:
                 retry = True
 
                 if self.result_data is not None:
                     _LOGGER.debug(
-                        "Radar file for %s not published yet, keeping the last result.",
-                        timestamp,
+                        "No radar data available for %s, keeping the last result.",
+                        expected,
                     )
                     return self.result_data
 
                 raise UpdateFailed(
                     "Radar data for "
-                    f"{self.downloader.build_url(timestamp)[1]} not yet available, "
+                    f"{expected:%Y-%m-%d %H:%M} UTC not available, "
                     "retrying in 15 seconds."
                 )
 
-            radar_bytes = await self.downloader.fetch_radar(timestamp)
+            timestamp, suffix = available
+
+            if timestamp != expected:
+                _LOGGER.info(
+                    "Radar data for %s not available, using the latest "
+                    "published file from %s instead.",
+                    expected,
+                    timestamp,
+                )
+
+            radar_bytes = await self.downloader.fetch_radar(
+                timestamp,
+                suffix,
+            )
 
             # h5 decoding (h5py) and rain mask detection are CPU-bound;
             # run them in the executor so the event loop is not blocked.

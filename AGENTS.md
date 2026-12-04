@@ -5,7 +5,7 @@ Guidance for AI coding agents (Claude Code, Codex, OpenCode, …) working in thi
 ## Project Overview
 
 Custom Home Assistant integration (installed via HACS) that pulls the latest MeteoSwiss
-"Radar precipitation" VL HDF5 image from the free MeteoSwiss open data API every 5 minutes,
+"Radar precipitation" composite (HDF5) from the free MeteoSwiss open data API every 5 minutes,
 and reports whether it is raining around the user's home location.
 
 Entities exposed (one device, `has_entity_name`):
@@ -14,8 +14,11 @@ Entities exposed (one device, `has_entity_name`):
 - `sensor.*` **Distance** — distance in km to the nearest rain (grid-based, 1 cell ≈ 1 km)
 - `sensor.*` **Last Radar Image** — timestamp of the radar image currently in use
 
-Data source: `https://data.geo.admin.ch/ch.meteoschweiz.ogd-radar-precip/YYYYMMDD-ch/rzcYYDDDHHMMvl.001.h5`
-(a new VL radar composite is published every 5 minutes, with a delay of up to a few minutes).
+Data source: `https://data.geo.admin.ch/ch.meteoschweiz.ogd-radar-precip/YYYYMMDD-ch/rzcYYDDDHHMM<KK>.001.h5`
+(a new radar composite is published every 5 minutes, with a delay of up to a few minutes).
+The two-letter `KK` code (`vl`/`ul`) depends on which radar stations were used for the
+composite and MeteoSwiss has changed it without notice (vl → ul on 2026-12-04), so the
+downloader tries known suffixes and walks back in time instead of hard-coding one filename.
 
 The integration is Switzerland-only (`"country": ["CH"]` in `hacs.json`). It requires the
 user to have set their location in Home Assistant (`hass.config` latitude/longitude are
@@ -55,14 +58,18 @@ The data pipeline per refresh (driven by `coordinator._async_update_data`):
 
 1. `_expected_timestamp()` floors "now" to the last 5-minute mark → that is which radar
    file the current half-hour cycle *should* contain.
-2. `RadarDownloader.radar_exists(timestamp)` — HTTP `HEAD`; the VL file is only published
-   after a delay, so this is usually 404 right after the mark.
-3. If not yet published:
+2. `RadarDownloader.find_available_radar(timestamp)` — the file for the expected mark may
+   be unpublished (publication delay) or published under a different product suffix, so the
+   known suffixes (`PRECIP_SUFFIXES`, tried in order: `ul`, `vl`) are probed via HTTP
+   `HEAD` at the expected timestamp and then at each of the previous `WALKBACK_MAX_STEPS`
+   (6) 5-minute steps. Returns the newest `(timestamp, suffix)` pair found, or `None`.
+3. If nothing was found:
    - reschedule a retry in 15 s (`_schedule_next_update(retry=True)`), and
    - if we already have data, silently return the previous `RadarResult` (keeps entities
      available — deliberate behavior, see "Gotchas"); only raise `UpdateFailed` when we
      have never succeeded.
-4. `RadarDownloader.fetch_radar(timestamp)` — HTTP `GET` → `BytesIO`.
+4. `RadarDownloader.fetch_radar(timestamp, suffix)` — HTTP `GET` → `BytesIO`.
+   (If step 2 fell back to an older file, an info log records the substitute.)
 5. `RadarData.from_bytes(bytes, threshold)` — reads `dataset1/data1/data` (reflectivity),
    converts the `where/UL_lat, UL_lon` corner to LV95 grid coordinates, and builds
    `rain_mask = values > threshold` (strict `>`!).
@@ -82,8 +89,11 @@ transient network error can never stop the update loop. Do not replace this with
 polling interval without understanding the retry logic above.
 
 `__init__.py` wires it up: creates the coordinator, stores it in `hass.data[DOMAIN]`
-*and* `entry.runtime_data`, forwards platform setups. On unload the platforms are unloaded
-*after* `coordinator.stop()` (which removes the time listener; the aiohttp session is
+*and* `entry.runtime_data`, forwards platform setups. If the first refresh fails, the
+raised `ConfigEntryNotReady` is deliberately swallowed: the entry still comes up
+(entities show as unavailable) and the coordinator's retry loop fills them in once data
+is reachable. Do not re-raise it. On unload the platforms are unloaded *after*
+`coordinator.stop()` (which removes the time listener; the aiohttp session is
 owned by Home Assistant and needs no closing) — keep that order.
 
 ## Development Setup
@@ -156,11 +166,15 @@ There is no build step. `mypy` is installed but not part of CI and has no config
 
 - **Do not "modernize" the API base URL** in `const.py` (`data.geo.admin.ch`): a switch
   to a newer endpoint was attempted and deliberately reverted (commit `54f6a85`).
-- The VL file for timestamp T appears only after a delay; the 15 s retry + "keep last
+- The file for timestamp T appears only after a delay; the 15 s retry + "keep last
   good data" behavior in `coordinator._async_update_data` is intentional (commit
   `797b137`). Tests pin both behaviors.
-- `RadarDownloader.build_url()` returns `(filename, url)` — the order is counterintuitive;
-  callers destructure with `_, url = ...`.
+- The product suffix in the filename is **not stable**: `vl` (5 radar stations) → `ul`
+  (4 stations) on 2026-12-04 07:00 UTC, and MeteoSwiss may change it again. `vl` and `ul`
+  live in `PRECIP_SUFFIXES` (`radar_downloader.py`) and are tried in order of preference —
+  if a new code appears, add it there; never hard-code a single suffix at the call sites.
+- `RadarDownloader.build_url(timestamp, suffix)` returns `(filename, url)` — the order is
+  counterintuitive; callers destructure with `_, url = ...`.
 - Rain threshold comparison is strictly `>`: a value exactly at the threshold is **not**
   rain. `test_from_bytes_threshold_boundary_is_exclusive` asserts this.
 - `RadarDownloader` uses Home Assistant's **shared** aiohttp session
