@@ -1,7 +1,9 @@
-homeassistant
+# Pinned to a known-good pair: p-h-c-c pins the homeassistant version it was
+# generated from, and HA 2026.x requires Python >=3.13. Bump both deliberately.
+homeassistant==2026.2.3
 pytest
 pytest-asyncio
-pytest-homeassistant-custom-component
+pytest-homeassistant-custom-component==0.13.316
 ruff
 mypy
 

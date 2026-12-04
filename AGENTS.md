@@ -88,8 +88,8 @@ owned by Home Assistant and needs no closing) — keep that order.
 
 ## Development Setup
 
-Requires Python ≥ 3.12 (Home Assistant constraint; the system `python3` on macOS is too old —
-use a 3.12+/3.13 interpreter, e.g. Homebrew).
+Requires Python ≥ 3.13 (the pinned test environment uses HA 2026.2, which requires 3.13.2;
+the system `python3` on macOS is too old — use a Homebrew interpreter).
 
 ```bash
 python3.13 -m venv .venv
@@ -148,8 +148,9 @@ There is no build step. `mypy` is installed but not part of CI and has no config
   `test_radar_data._build_fake_h5_bytes`) — reuse that helper instead of downloading
   real radar files.
 - CI (`.github/workflows/tests.yml`) runs: `ruff check` → `pytest` → `hassfest` → HACS
-  validation, on Python 3.12, plus a weekly cron to catch upstream Home Assistant
-  changes.
+  validation, on Python 3.13, plus a weekly cron to catch upstream Home Assistant
+  changes (the hassfest/HACS steps track current core; the test dependencies in
+  `requirements_test.txt` are pinned to a known-good HA release and bumped deliberately).
 
 ## Gotchas (learned from the git history)
 
