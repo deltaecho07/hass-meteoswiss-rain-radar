@@ -30,7 +30,7 @@ custom_components/meteoswiss_rain_radar/    # the integration
   const.py               # DOMAIN, PLATFORMS, defaults, CONF_* keys, API base URL, VERSION
   config_flow.py         # user flow (radius + threshold; lat/lon captured from hass.config) + options flow
   coordinator.py         # MeteoSwissRainRadarCoordinator: scheduling + data pipeline
-  radar_downloader.py    # RadarDownloader: lazy shared httpx client, HEAD check + GET
+  radar_downloader.py    # RadarDownloader: HEAD check + GET via HA's shared aiohttp session
   radar.py               # RadarData: h5 parsing (h5py/numpy), builds boolean rain_mask
   geo.py                 # wgs84_to_grid(): WGS84 -> CH1903+ (EPSG:2056) via pyproj
   detector.py            # RainDetector: nearest wet cell within radius
@@ -42,7 +42,7 @@ custom_components/meteoswiss_rain_radar/    # the integration
 tests/
   test_coordinator.py    # scheduling + _async_update_data (hass + freezer fixtures)
   test_radar_data.py     # h5 parsing, uses in-memory fake h5 files
-  test_radar_downloader.py # URL building + mocked HTTP (httpx_mock)
+  test_radar_downloader.py # URL building + mocked HTTP (aioclient_mock)
 .github/workflows/tests.yml   # CI: ruff, pytest, hassfest, HACS validation
 hacs.json                # HACS metadata
 pyproject.toml           # project metadata + [tool.ruff] + [tool.pytest] config
@@ -69,17 +69,22 @@ The data pipeline per refresh (driven by `coordinator._async_update_data`):
 6. `RainDetector.detect(radar, lat, lon, radius_km)` — converts home position to the same
    LV95 grid, scans a disk of `ceil(radius_km)` cells around it, returns
    `(rain: bool, distance_km: float | None)`.
+
+   Steps 5 and 6 are CPU-bound (h5py decode, numpy mask, Python loops) and run via
+   `await hass.async_add_executor_job(...)` — never call them directly on the event loop.
 7. Result stored in `RadarResult` (models.py) and the next 5-minute update is scheduled.
 
 Scheduling quirk: instead of the standard `update_interval`, the coordinator schedules an
 `async_track_point_in_utc_time` callback for `next 5-minute mark + 50 s` (handles the
-hour rollover at minute 57–59). Do not replace this with a plain polling interval without
-understanding the retry logic above.
+hour rollover at minute 57–59). `_async_update_data` re-arms that schedule in a
+`finally` block (15 s retry after any failure, next 5-minute mark after success) so a
+transient network error can never stop the update loop. Do not replace this with a plain
+polling interval without understanding the retry logic above.
 
 `__init__.py` wires it up: creates the coordinator, stores it in `hass.data[DOMAIN]`
 *and* `entry.runtime_data`, forwards platform setups. On unload the platforms are unloaded
-*after* `coordinator.stop()` (which closes the shared httpx client and removes the time
-listener) — keep that order.
+*after* `coordinator.stop()` (which removes the time listener; the aiohttp session is
+owned by Home Assistant and needs no closing) — keep that order.
 
 ## Development Setup
 
@@ -132,9 +137,10 @@ There is no build step. `mypy` is installed but not part of CI and has no config
 - HA-dependent tests use the `hass` and `MockConfigEntry` fixtures from
   `pytest-homeassistant_custom-component`; time-dependent tests use `freezer`
   (pytest-freezer).
-- All network access is mocked: `httpx_mock` (pytest-httpx) for the downloader,
-  `unittest.mock` patches for `RadarData`/`RadarDownloader`/`RainDetector` in the
-  coordinator tests. Never hit the real MeteoSwiss API from tests.
+- All network access is mocked: `aioclient_mock` (from
+  `pytest-homeassistant-custom-component`) for the downloader, `unittest.mock` patches for
+  `RadarData`/`RadarDownloader`/`RainDetector` in the coordinator tests. Never hit the
+  real MeteoSwiss API from tests.
 - When patching a helper that is imported into a module (e.g. `wgs84_to_grid` in
   `radar.py`), patch it **at the point of use** (`...radar.wgs84_to_grid`), not in the
   defining module.
@@ -156,17 +162,19 @@ There is no build step. `mypy` is installed but not part of CI and has no config
   callers destructure with `_, url = ...`.
 - Rain threshold comparison is strictly `>`: a value exactly at the threshold is **not**
   rain. `test_from_bytes_threshold_boundary_is_exclusive` asserts this.
-- `RadarDownloader` lazily creates **one** shared `httpx.AsyncClient` (timeout 30 s) and
-  sends `Cache-Control: no-cache` to defeat edge caches. `coordinator.stop()` closes it.
-  Don't spawn a client per request.
+- `RadarDownloader` uses Home Assistant's **shared** aiohttp session
+  (`async_get_clientsession(hass)`) with a 30 s per-request timeout and sends
+  `Cache-Control: no-cache` to defeat edge caches. Do not create your own client, and do
+  **not** add `aiohttp`/`httpx` to `manifest.json` requirements — they are HA core
+  dependencies and hassfest rejects them.
 - The h5 `where/xscale` attribute is in meters (1000 for the VL product); the detector
   treats one grid cell as 1 km when reporting distance.
 
 ## Versioning & Releases
 
 - `manifest.json` → `version` and `pyproject.toml` → `version` are the two sources of
-  truth shown to users/HACS. `const.VERSION` currently lags behind and should be bumped
-  along with them.
+  truth shown to users/HACS. `const.VERSION` is metadata-only (unused by the code);
+  keep it in sync with them.
 - Release flow: bump the version in `manifest.json` + `pyproject.toml` (+ `const.VERSION`
   for consistency) → commit → create a git tag (HACS updates are tag-based).
 - `hacs.json` must keep `country: ["CH"]` and the integration name.
@@ -175,6 +183,3 @@ There is no build step. `mypy` is installed but not part of CI and has no config
 
 - `LICENSE` file is **MIT** but `pyproject.toml` declares `license = "Apache-2.0"`.
   Pick one with the maintainer; don't silently change either.
-- `const.py` `VERSION = "0.1.0"` is stale relative to the 0.1.3 in manifest/pyproject.
-- `requirements_test.txt` has a stray trailing space after `pytest-asyncio`; harmless but
-  tidy it if you touch the file.

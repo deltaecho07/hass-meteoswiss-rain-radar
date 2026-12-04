@@ -1,6 +1,7 @@
 """Tests for RadarDownloader.
 
-Requires: pip install pytest pytest-asyncio pytest-httpx
+Requires: pip install pytest pytest-asyncio
+          pytest-homeassistant-custom-component
 
 """
 
@@ -9,8 +10,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from io import BytesIO
 
-import httpx
 import pytest
+from aiohttp.client_exceptions import ClientResponseError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from custom_components.meteoswiss_rain_radar.const import METEOSWISS_API_BASE_URL
 from custom_components.meteoswiss_rain_radar.radar_downloader import RadarDownloader
@@ -22,11 +24,11 @@ EXPECTED_URL = f"{METEOSWISS_API_BASE_URL}20240305-ch/{EXPECTED_FILENAME}"
 
 
 @pytest.fixture
-async def downloader():
-    """Provide a RadarDownloader instance and clean up its client afterwards."""
-    dl = RadarDownloader()
-    yield dl
-    await dl.close()
+def downloader(hass, aioclient_mock) -> RadarDownloader:
+    """Provide a RadarDownloader wired to HA's shared (mocked) session."""
+    return RadarDownloader(
+        async_get_clientsession(hass),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -51,27 +53,22 @@ def test_build_url():
 
 
 @pytest.mark.asyncio
-async def test_radar_exists_true(downloader, httpx_mock):
-    httpx_mock.add_response(
-        method="HEAD",
-        url=EXPECTED_URL,
-        status_code=200,
-    )
+async def test_radar_exists_true(downloader, aioclient_mock):
+    aioclient_mock.head(EXPECTED_URL)
 
     exists = await downloader.radar_exists(TEST_DT)
 
     assert exists is True
-    request = httpx_mock.get_requests()[0]
-    assert request.headers["Cache-Control"] == "no-cache"
+    assert aioclient_mock.call_count == 1
+    method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert method.upper() == "HEAD"
+    assert str(url) == EXPECTED_URL
+    assert headers["Cache-Control"] == "no-cache"
 
 
 @pytest.mark.asyncio
-async def test_radar_exists_false(downloader, httpx_mock):
-    httpx_mock.add_response(
-        method="HEAD",
-        url=EXPECTED_URL,
-        status_code=404,
-    )
+async def test_radar_exists_false(downloader, aioclient_mock):
+    aioclient_mock.head(EXPECTED_URL, status=404)
 
     exists = await downloader.radar_exists(TEST_DT)
 
@@ -84,30 +81,23 @@ async def test_radar_exists_false(downloader, httpx_mock):
 
 
 @pytest.mark.asyncio
-async def test_fetch_radar_success(downloader, httpx_mock):
+async def test_fetch_radar_success(downloader, aioclient_mock):
     fake_content = b"fake-h5-binary-data"
-    httpx_mock.add_response(
-        method="GET",
-        url=EXPECTED_URL,
-        status_code=200,
-        content=fake_content,
-    )
+    aioclient_mock.get(EXPECTED_URL, content=fake_content)
 
     result = await downloader.fetch_radar(TEST_DT)
 
     assert isinstance(result, BytesIO)
     assert result.read() == fake_content
-    request = httpx_mock.get_requests()[0]
-    assert request.headers["Cache-Control"] == "no-cache"
+    method, url, _data, headers = aioclient_mock.mock_calls[0]
+    assert method.upper() == "GET"
+    assert str(url) == EXPECTED_URL
+    assert headers["Cache-Control"] == "no-cache"
 
 
 @pytest.mark.asyncio
-async def test_fetch_radar_raises_on_http_error(downloader, httpx_mock):
-    httpx_mock.add_response(
-        method="GET",
-        url=EXPECTED_URL,
-        status_code=500,
-    )
+async def test_fetch_radar_raises_on_http_error(downloader, aioclient_mock):
+    aioclient_mock.get(EXPECTED_URL, status=500)
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ClientResponseError):
         await downloader.fetch_radar(TEST_DT)

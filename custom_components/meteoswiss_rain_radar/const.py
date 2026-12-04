@@ -1,7 +1,7 @@
 from homeassistant.const import Platform
 
 DOMAIN = "meteoswiss_rain_radar"
-VERSION = "0.1.0"
+VERSION = "0.1.4"
 
 PLATFORMS = [
     Platform.SENSOR,

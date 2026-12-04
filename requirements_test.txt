@@ -1,7 +1,6 @@
 homeassistant
 pytest
-pytest-asyncio 
-pytest-httpx
+pytest-asyncio
 pytest-homeassistant-custom-component
 ruff
 mypy
@@ -10,4 +9,3 @@ mypy
 h5py
 numpy
 pyproj
-httpx

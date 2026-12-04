@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -27,6 +28,7 @@ from custom_components.meteoswiss_rain_radar.const import (
 from custom_components.meteoswiss_rain_radar.coordinator import (
     MeteoSwissRainRadarCoordinator,
 )
+from custom_components.meteoswiss_rain_radar.models import RadarResult
 
 MODULE = "custom_components.meteoswiss_rain_radar.coordinator"
 
@@ -46,11 +48,14 @@ def make_entry(**data_overrides) -> MockConfigEntry:
 def coordinator(hass):
     entry = make_entry()
     entry.add_to_hass(hass)
-    with patch(f"{MODULE}.RadarDownloader"), patch(f"{MODULE}.RainDetector"):
+    with (
+        patch(f"{MODULE}.RadarDownloader"),
+        patch(f"{MODULE}.RainDetector"),
+        patch(f"{MODULE}.async_get_clientsession", return_value=MagicMock()),
+    ):
         coord = MeteoSwissRainRadarCoordinator(hass, entry)
     # Replace with fresh AsyncMocks so we can assert on individual tests.
     coord.downloader = MagicMock()
-    coord.downloader.close = AsyncMock()
     coord.downloader.radar_exists = AsyncMock()
     coord.downloader.fetch_radar = AsyncMock()
     coord.downloader.build_url = MagicMock(
@@ -69,7 +74,11 @@ def test_init_sets_up_attributes(hass):
     entry = make_entry()
     entry.add_to_hass(hass)
 
-    with patch(f"{MODULE}.RadarDownloader"), patch(f"{MODULE}.RainDetector"):
+    with (
+        patch(f"{MODULE}.RadarDownloader"),
+        patch(f"{MODULE}.RainDetector"),
+        patch(f"{MODULE}.async_get_clientsession", return_value=MagicMock()),
+    ):
         coord = MeteoSwissRainRadarCoordinator(hass, entry)
 
     assert coord.entry is entry
@@ -90,13 +99,12 @@ def test_start_schedules_next_update(coordinator):
 
 
 @pytest.mark.asyncio
-async def test_stop_closes_downloader_and_removes_listener(coordinator):
+async def test_stop_removes_listener(coordinator):
     remove_listener = MagicMock()
     coordinator._remove_listener = remove_listener
 
     await coordinator.stop()
 
-    coordinator.downloader.close.assert_awaited_once()
     remove_listener.assert_called_once()
     assert coordinator._remove_listener is None
 
@@ -107,7 +115,7 @@ async def test_stop_without_listener_does_not_raise(coordinator):
 
     await coordinator.stop()
 
-    coordinator.downloader.close.assert_awaited_once()
+    assert coordinator._remove_listener is None
 
 
 # ---------------------------------------------------------------------------
@@ -242,14 +250,14 @@ async def test_async_update_data_success_uses_options_over_data(coordinator):
 
         result = await coordinator._async_update_data()
 
-    mock_radar_data_cls.from_bytes.assert_called_once_with(radar_bytesio, threshold=0.5)
+    mock_radar_data_cls.from_bytes.assert_called_once_with(radar_bytesio, 0.5)
     coordinator.detector.detect.assert_called_once_with(
         fake_radar_data,
-        latitude=47.0,
-        longitude=7.5,
-        radius_km=20,
+        47.0,
+        7.5,
+        20,
     )
-    mock_schedule.assert_called_once_with()
+    mock_schedule.assert_called_once_with(retry=False)
 
     assert result.radar is fake_radar_data
     assert result.rain is True
@@ -273,10 +281,92 @@ async def test_async_update_data_success_falls_back_to_entry_data(coordinator):
 
         await coordinator._async_update_data()
 
-    mock_radar_data_cls.from_bytes.assert_called_once_with(radar_bytesio, threshold=0.2)
+    mock_radar_data_cls.from_bytes.assert_called_once_with(radar_bytesio, 0.2)
     coordinator.detector.detect.assert_called_once_with(
         mock_radar_data_cls.from_bytes.return_value,
-        latitude=47.0,
-        longitude=7.5,
-        radius_km=10,
+        47.0,
+        7.5,
+        10,
     )
+
+
+@pytest.mark.asyncio
+async def test_async_update_data_keeps_last_result_when_not_yet_published(
+    coordinator,
+):
+    # The file is not published yet but we already have data: silently
+    # return the previous result and schedule a 15 s retry.
+    last_result = RadarResult(
+        radar=MagicMock(name="RadarData"),
+        rain=True,
+        distance_km=1.2,
+        last_update=datetime(2024, 1, 1, 10, 0, tzinfo=UTC),
+    )
+    coordinator.result_data = last_result
+    coordinator.downloader.radar_exists.return_value = False
+
+    with patch.object(coordinator, "_schedule_next_update") as mock_schedule:
+        result = await coordinator._async_update_data()
+
+    assert result is last_result
+    coordinator.downloader.fetch_radar.assert_not_awaited()
+    mock_schedule.assert_called_once_with(retry=True)
+
+
+@pytest.mark.parametrize(
+    "failing_step",
+    ["radar_exists", "fetch_radar"],
+)
+@pytest.mark.asyncio
+async def test_async_update_data_transient_error_schedules_retry(
+    coordinator,
+    failing_step,
+):
+    # A network failure (e.g. connection error, timeout, HTTP 5xx) must not
+    # kill the update loop: raise UpdateFailed but re-arm the 15 s retry.
+    coordinator.downloader.radar_exists.return_value = True
+    failing_mock = getattr(coordinator.downloader, failing_step)
+    failing_mock.side_effect = aiohttp.ClientConnectionError()
+
+    with (
+        patch.object(coordinator, "_schedule_next_update") as mock_schedule,
+        pytest.raises(UpdateFailed),
+    ):
+        await coordinator._async_update_data()
+
+    mock_schedule.assert_called_once_with(retry=True)
+    if failing_step == "radar_exists":
+        coordinator.downloader.fetch_radar.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_async_update_data_runs_cpu_bound_work_in_executor(coordinator):
+    # h5 decoding and rain detection must run off the event loop.
+    coordinator.downloader.radar_exists.return_value = True
+    radar_bytesio = BytesIO(b"raw-bytes")
+    coordinator.downloader.fetch_radar.return_value = radar_bytesio
+    fake_radar_data = MagicMock(name="RadarData")
+    coordinator.detector.detect.return_value = (True, 3.5)
+
+    original_add_job = coordinator.hass.async_add_executor_job
+    jobs: list[tuple[object, tuple]] = []
+
+    async def spy_add_job(func, *args):
+        jobs.append((func, args))
+        return await original_add_job(func, *args)
+
+    with (
+        patch.object(coordinator, "_schedule_next_update"),
+        patch.object(
+            coordinator.hass,
+            "async_add_executor_job",
+            spy_add_job,
+        ),
+        patch(f"{MODULE}.RadarData") as mock_radar_data_cls,
+    ):
+        mock_radar_data_cls.from_bytes.return_value = fake_radar_data
+
+        await coordinator._async_update_data()
+
+    assert jobs[0] == (mock_radar_data_cls.from_bytes, (radar_bytesio, 0.2))
+    assert jobs[1] == (coordinator.detector.detect, (fake_radar_data, 47.0, 7.5, 10))

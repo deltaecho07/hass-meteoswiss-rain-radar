@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -29,7 +30,9 @@ class MeteoSwissRainRadarCoordinator(DataUpdateCoordinator[RadarResult]):
             name=DOMAIN,
         )
         self.entry = entry
-        self.downloader = RadarDownloader()
+        self.downloader = RadarDownloader(
+            async_get_clientsession(hass),
+        )
         self.detector = RainDetector()
         self.result_data: RadarResult | None = None
         self._remove_listener = None
@@ -38,7 +41,8 @@ class MeteoSwissRainRadarCoordinator(DataUpdateCoordinator[RadarResult]):
         self._schedule_next_update()
 
     async def stop(self):
-        await self.downloader.close()
+        # The shared aiohttp session is owned by Home Assistant, so there
+        # is nothing to close here: just remove the time listener.
         if self._remove_listener:
             self._remove_listener()
             self._remove_listener = None
@@ -104,43 +108,72 @@ class MeteoSwissRainRadarCoordinator(DataUpdateCoordinator[RadarResult]):
         self,
     ) -> RadarResult:
         timestamp = self._expected_timestamp()
-        if not await self.downloader.radar_exists(
-            timestamp,
-        ):
-            self._schedule_next_update(retry=True)
 
-            if self.result_data is not None:
-                return self.result_data
+        retry = False
+        try:
+            if not await self.downloader.radar_exists(
+                timestamp,
+            ):
+                retry = True
 
-            raise UpdateFailed(
-                "Radar data for "
-                f"{self.downloader.build_url(timestamp)[1]} not yet available, "
-                "retrying in 15 seconds."
+                if self.result_data is not None:
+                    _LOGGER.debug(
+                        "Radar file for %s not published yet, keeping the last result.",
+                        timestamp,
+                    )
+                    return self.result_data
+
+                raise UpdateFailed(
+                    "Radar data for "
+                    f"{self.downloader.build_url(timestamp)[1]} not yet available, "
+                    "retrying in 15 seconds."
+                )
+
+            radar_bytes = await self.downloader.fetch_radar(timestamp)
+
+            # h5 decoding (h5py) and rain mask detection are CPU-bound;
+            # run them in the executor so the event loop is not blocked.
+            radar_data = await self.hass.async_add_executor_job(
+                RadarData.from_bytes,
+                radar_bytes,
+                self.entry.options.get(
+                    CONF_THRESHOLD,
+                    self.entry.data[CONF_THRESHOLD],
+                ),
             )
-        radar_bytes = await self.downloader.fetch_radar(timestamp)
 
-        radar_data = RadarData.from_bytes(
-            radar_bytes,
-            threshold=self.entry.options.get(
-                CONF_THRESHOLD,
-                self.entry.data[CONF_THRESHOLD],
-            ),
-        )
+            rain, distance = await self.hass.async_add_executor_job(
+                self.detector.detect,
+                radar_data,
+                self.entry.data["latitude"],
+                self.entry.data["longitude"],
+                self.entry.options.get(
+                    CONF_RADIUS,
+                    self.entry.data[CONF_RADIUS],
+                ),
+            )
 
-        rain, distance = self.detector.detect(
-            radar_data,
-            latitude=self.entry.data["latitude"],
-            longitude=self.entry.data["longitude"],
-            radius_km=self.entry.options.get(
-                CONF_RADIUS,
-                self.entry.data[CONF_RADIUS],
-            ),
-        )
-        self._schedule_next_update()
-        self.result_data = RadarResult(
-            radar=radar_data,
-            rain=rain,
-            distance_km=distance,
-            last_update=timestamp,
-        )
-        return self.result_data
+            self.result_data = RadarResult(
+                radar=radar_data,
+                rain=rain,
+                distance_km=distance,
+                last_update=timestamp,
+            )
+            return self.result_data
+        except UpdateFailed:
+            retry = True
+            raise
+        except Exception as err:
+            # Connection errors, timeouts, HTTP 5xx and decode errors must
+            # not kill the update loop: mark the update as failed after
+            # the retry has been scheduled in the finally block.
+            retry = True
+            _LOGGER.debug(
+                "Error fetching radar data: %s",
+                err,
+            )
+            raise UpdateFailed(f"Error fetching radar data: {err}") from err
+        finally:
+            # Re-arm the schedule exactly once on every path: a 15 s retry
+            # after a failure, the next 5-minute mark after a success.
+            self._schedule_next_update(retry=retry)

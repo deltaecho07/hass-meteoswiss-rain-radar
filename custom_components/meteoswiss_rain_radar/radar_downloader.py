@@ -3,18 +3,21 @@ from __future__ import annotations
 from datetime import datetime
 from io import BytesIO
 
-import httpx
+import aiohttp
 
 from .const import METEOSWISS_API_BASE_URL
 
+REQUEST_TIMEOUT = 30
+
 
 class RadarDownloader:
-    def __init__(self):
-        self._client = None
+    """Download radar files via Home Assistant's shared aiohttp session."""
 
-    async def close(self):
-        if self._client:
-            await self._client.aclose()
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+    ):
+        self._session = session
 
     @staticmethod
     def build_filename(dt: datetime) -> str:
@@ -38,18 +41,23 @@ class RadarDownloader:
         timestamp: datetime,
     ) -> bool:
         _, url = self.build_url(timestamp)
-        if not self._client:
-            self._client = httpx.AsyncClient(timeout=30)
-        response = await self._client.head(url, headers={"Cache-Control": "no-cache"})
-        return response.status_code == 200
+        async with self._session.head(
+            url,
+            headers={"Cache-Control": "no-cache"},
+            timeout=REQUEST_TIMEOUT,
+        ) as response:
+            return response.status == 200
 
     async def fetch_radar(
         self,
         timestamp: datetime,
     ) -> BytesIO:
         _, url = self.build_url(timestamp)
-        if not self._client:
-            self._client = httpx.AsyncClient(timeout=30)
-        response = await self._client.get(url, headers={"Cache-Control": "no-cache"})
-        response.raise_for_status()
-        return BytesIO(response.content)
+        async with self._session.get(
+            url,
+            headers={"Cache-Control": "no-cache"},
+            timeout=REQUEST_TIMEOUT,
+        ) as response:
+            response.raise_for_status()
+            content = await response.read()
+        return BytesIO(content)
